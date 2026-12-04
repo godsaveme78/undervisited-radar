@@ -12,10 +12,15 @@ keeps compounding. A lookup table (median future-daily / level,
 fitted on the 12 training snapshots) converts (slope bin, R^2 band)
 into a projected 30-day coverage of the gap to 100,000 visits,
 adjusted by a quality factor from favorites rate and session length.
-The platform drift of big games (median log-ratio, last vs first
-day) classifies the week (viral / normal / quiet) and sets how many
-picks are allowed, and a hard gate empties the list in a strongly
-falling week with no convincing candidate.
+A weak-retention discount halves that factor for games players
+neither favorite (favorites rate under 70% of the snapshot median)
+nor stay in (sessions under half the median): such growth rarely
+sustains a breakout, and without the discount viral weeks kept
+ranking those games above solid growers. The platform drift of big
+games (median log-ratio, last vs first day) classifies the week
+(viral / normal / quiet) and sets how many picks are allowed, and
+a hard gate empties the list in a strongly falling week with no
+convincing candidate.
 
 Python 3.13 standard library only. No network, no randomness,
 fully deterministic.
@@ -132,6 +137,14 @@ def rank_snapshot(snapshot):
         ss = g.get("avg_session_min", 0.0) / med_ss if med_ss else 1.0
         gap = 100000 - visits
         q = clamp(fs, 0.7, 1.4) ** 0.4 * clamp(ss, 0.8, 1.3) ** 0.4
+        # Weak-retention discount: a game players neither favorite
+        # (favorites rate under 70% of the snapshot median) nor stay in
+        # (sessions under half the median) rarely sustains a breakout,
+        # however fast it is growing right now. The plain q factor only
+        # ever cut cover by ~20% for such games, so viral weeks kept
+        # ranking them above solid growers. Halving q demotes them.
+        if fs < 0.7 or ss < 0.5:
+            q *= 0.5
 
         if slope < -0.5:
             sb = 0
