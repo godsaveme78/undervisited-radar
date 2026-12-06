@@ -1,48 +1,43 @@
-#!/usr/bin/env python3
-"""Undervisited Radar: rank the next Roblox breakout.
+"""Undervisited Roblox Radar v4.
 
-Reads each snapshot JSON in the input directory and writes one
-{"ranked": [...]} answer per snapshot to the output directory.
+Reads one snapshot of Roblox game records and writes a ranked shortlist of
+the eligible games (under 25,000 visits) most likely to pass 100,000 visits
+within the next 30 days.
 
-Model: for every game under 25,000 visits, fit an OLS line to
-log(daily_visits + 1) over its nonzero days. The slope only means
-growth when the fit is tight (high R^2): a steep slope with a low
-R^2 is a collapsing game, while a moderate slope with R^2 >= 0.8
-keeps compounding. A lookup table (median future-daily / level,
-fitted on the 12 training snapshots) converts (slope bin, R^2 band)
-into a projected 30-day coverage of the gap to 100,000 visits,
-adjusted by a quality factor from favorites rate and session length.
+Method (two tracks, both built on a capped, slowly-decaying exponential
+projection of the mean of the last 3 daily counts):
 
-Two retention corrections shape that quality factor. First, the
-weak-retention discount (v2): a game players neither favorite
-(favorites rate under 70% of the snapshot median) nor stay in
-(sessions under half the median) rarely sustains a breakout, so its
-factor is halved. Graded replacements were all worse (the v2 binary
-cut beats every smooth scaling tried: p09 falls 0.91 -> 0.81-0.82),
-so the binary cut stays.
+1. Steady track: every eligible game gets a projection probability that its
+   visits + 30 days of growth reach 100,000, multiplied by a mild quality
+   factor (log-fit R-squared, favorites share, session length, spike
+   discount) and a strong quality gate that rewards smooth, persistent
+   growth: (0.2 + 0.8*R^2^3) * (0.2 + 0.8*up-fraction^3).
+2. Launch track: young games (released at most 10 days ago) whose 10-day
+   log-slope is steep are scored separately. Their growth rate is measured
+   over their active days only (slope and log-slope of the last 3 days),
+   because the 10-day slope of a launch is inflated by the zeros before
+   release and its plain up-fraction is structurally low. A launch only
+   counts when it has at least 3 active days and a recent level of at
+   least 200 visits a day, and only when its score clears a per-kind
+   threshold.
 
-Second, the quiet-week steady-grower boost (v3): in a mildly
-falling week (-0.18 < drift <= 0) a game with a tight, moderate
-climb (R^2 >= 0.8, slope 0.10-0.25) is the kind of grower the
-platform dip hides rather than kills, so its cover is multiplied
-by 1.5. This catches p04's g18291 (slope 0.110, R^2 0.86, cover
-0.43 -> 0.65, a breakout the v2 list missed) without touching any
-other week: p04 rises 0.553 -> 0.699 in-sample and in leave-one-
-week-out, and the dev mean rises 0.7658 -> 0.7780 (LO-WO 0.7385
--> 0.7507). The boost is deliberately fenced off from collapsing
-weeks (drift <= -0.18): unguarded, 1.5x already breaks the
-no-breakout gate in p11, and 2.0x breaks p10 too, so the gate
-weeks never see boosted covers. Raw threshold cuts and launch
-picks in quiet weeks were re-tested for v3 and rejected again
-(they demote p01/p02 to 0.47/0.39).
+The kind of week is inferred from the whole platform: the median over all
+games of log((mean of last 3 days + 1) / (mean of first 3 days + 1)).
+A strongly negative drift means nothing broke out, so the answer is empty.
+List sizes follow the kind: quiet 1 steady + 1 launch, normal 4 steady +
+1 launch, viral 7 steady + 3 launches. In a normal week a launch slot
+whose score is below threshold is left empty on purpose: a fifth pick
+only grows the score's denominator when the week holds four breakouts.
+In quiet and viral weeks the empty slots are filled with the next steady
+games instead (in a quiet week the second steady game is a real
+candidate; in a viral week the denominator is already maxed out).
 
-The platform drift of big games (median log-ratio, last vs first
-day) classifies the week (viral / normal / quiet) and sets how
-many picks are allowed, and a hard gate empties the list in a
-strongly falling week with no convincing candidate.
-
-Python 3.13 standard library only. No network, no randomness,
-fully deterministic.
+Usage: python3 main.py [input_dir] [output_dir]
+Input/output directories may also come from the MAKEFUN_INPUT_DIR and
+MAKEFUN_OUTPUT_DIR environment variables; the defaults are /input /output.
+Each <id>.in in the input directory produces an <id>.out with JSON
+{"ranked": [...]}. The program is deterministic and uses only the
+standard library.
 """
 
 import json
@@ -50,283 +45,280 @@ import math
 import os
 import sys
 
-SLOPE_BINS = [-0.5, -0.05, 0.02, 0.06, 0.10, 0.14, 0.18, 0.25, 0.5]
-R2_BANDS = [0.0, 0.5, 0.8, 1.01]
-
-# Median fut_ratio (future daily visits / level) per (slope bin, R2 band),
-# fitted on the 12 training snapshots.
-MED = {
-    (0, 0): 0.3574, (0, 1): 0.4975, (0, 2): 0.4383,
-    (1, 0): 0.8990, (1, 1): 0.6904,
-    (2, 0): 1.0826, (2, 1): 1.2713, (2, 2): 0.9542,
-    (3, 0): 0.5734, (3, 1): 1.4795, (3, 2): 2.0302,
-    (4, 0): 0.4583, (4, 1): 3.1799, (4, 2): 2.5660,
-    (5, 0): 0.3423, (5, 1): 0.2316, (5, 2): 3.1458,
-    (6, 0): 0.1479, (6, 1): 0.1520, (6, 2): 7.4360,
-    (7, 0): 0.6215, (7, 1): 0.1763, (7, 2): 18.4984,
-}
-BAND_MED = {0: 0.8727, 1: 0.7571, 2: 0.7510}
-
-# Quiet-week steady-grower boost (v3): multiplier, drift window, and
-# the slope / R^2 window a game must sit in to earn it. The drift
-# window's lower edge matches the no-breakout gate's (-0.18) so the
-# boost can never inflate a cover past the gate in a collapsing week.
-QUIET_BOOST = 1.5
-QUIET_BOOST_DRIFT_LO = -0.18
-QUIET_BOOST_DRIFT_HI = 0.0
-QUIET_BOOST_SLOPE_LO = 0.10
-QUIET_BOOST_SLOPE_HI = 0.25
-QUIET_BOOST_R2_MIN = 0.8
-
-# Week-plan table: (max picks, cover threshold, launch slots) by week
-# type. Viral weeks get the most room, quiet weeks the least, and
-# quiet weeks take no launch picks at all.
-WEEK_PLANS = {
-    "viral": (10, 0.6, 3),
-    "normal": (7, 0.6, 2),
-    "quiet": (4, 0.6, 0),
-}
-
-# No-breakout gate: below this drift, an empty list beats weak picks
-# unless some candidate's cover clears this bar.
-GATE_DRIFT = -0.18
-GATE_COVER = 2.5
+# --- tuned constants -------------------------------------------------------
+PROJ_CAP = 0.15        # cap on the steady daily log-growth rate
+PROJ_DECAY = 0.97      # per-day decay of the growth rate
+PROJ_SPREAD = 0.45     # logistic spread as a fraction of the projection
+GATE_BASE = 0.2        # base of the strong quality gate
+GATE_EXP = 3           # exponent of the strong quality gate
+LAUNCH_CAP = 0.10      # cap on the launch daily growth rate
+LAUNCH_MIN_LEVEL = 200.0   # a launch needs this recent daily level
+LAUNCH_MIN_ACTIVE = 3      # ... and this many active days
+LAUNCH_MAX_AGE = 10        # ... and to be at most this many days old
+LAUNCH_MIN_SLOPE = 0.4     # ... and a steep 10-day log-slope
+THRESHOLDS = {"quiet": 0.02, "normal": 0.35, "viral": 0.08}
+SLOTS = {"quiet": (1, 1), "normal": (4, 1), "viral": (7, 3), "none": (0, 0)}
+FILL_STEADY = {"quiet": True, "normal": False, "viral": True, "none": False}
 
 
-def slope_bin(slope):
-    """Index into SLOPE_BINS for a slope (edge bins catch the tails)."""
-    if slope < -0.5:
-        return 0
-    if slope >= 0.5:
-        return 7
-    for k in range(8):
-        if SLOPE_BINS[k] <= slope < SLOPE_BINS[k + 1]:
-            return k
-    return 7
+def _log_slope(values):
+    """Slope and R-squared of a least-squares fit of log(x + 1) on time."""
+    n = len(values)
+    if n < 2:
+        return 0.0, 0.0
+    ys = [math.log(v + 1.0) for v in values]
+    mx = (n - 1) / 2.0
+    my = sum(ys) / n
+    sxx = 0.0
+    sxy = 0.0
+    syy = 0.0
+    for i, y in enumerate(ys):
+        dx = i - mx
+        dy = y - my
+        sxx += dx * dx
+        sxy += dx * dy
+        syy += dy * dy
+    if sxx <= 0.0:
+        return 0.0, 0.0
+    slope = sxy / sxx
+    r2 = (sxy * sxy) / (sxx * syy) if syy > 0.0 else 0.0
+    if r2 < 0.0:
+        r2 = 0.0
+    elif r2 > 1.0:
+        r2 = 1.0
+    return slope, r2
 
 
-def r2_band(r2):
-    """Index into R2_BANDS for an R^2."""
-    for k in range(3):
-        if R2_BANDS[k] <= r2 < R2_BANDS[k + 1]:
-            return k
-    return 2
+def _up_fraction(values):
+    """Share of day-to-day steps where the count rose."""
+    n = len(values)
+    if n < 2:
+        return 0.0
+    ups = 0
+    for i in range(n - 1):
+        if values[i + 1] > values[i]:
+            ups += 1
+    return ups / (n - 1)
 
 
-def retention_factor(fs, ss):
-    """Weak-retention discount (v2, binary).
+def game_features(game):
+    """Per-game features used by both tracks. Missing keys are tolerated."""
+    daily = game.get("daily_visits") or []
+    n = len(daily)
+    visits = game.get("visits") or 0
+    if visits < 0:
+        visits = 0
+    last3 = daily[-3:] if n else []
+    m3 = (sum(last3) / len(last3)) if last3 else 0.0
+    m14 = (sum(daily) / n) if n else 0.0
+    spike = (max(daily) / m14) if m14 > 0.0 else 1.0
+    slope, r2 = _log_slope(daily[-10:])
+    up = _up_fraction(daily)
+    # Active days: from the first nonzero count onward.
+    first = n
+    for i, v in enumerate(daily):
+        if v > 0:
+            first = i
+            break
+    active = daily[first:]
+    nact = len(active)
+    up_act = _up_fraction(active)
+    slope_nz, r2_nz = _log_slope(active)
+    sl3, _ = _log_slope(daily[-3:])
+    fav = 0.0
+    if visits > 0:
+        fav = (game.get("favorites") or 0) / visits
+    sess = game.get("avg_session_min") or 0.0
+    age = game.get("days_since_release") or 1
+    if age < 1:
+        age = 1
+    return {
+        "id": game.get("id"),
+        "visits": visits,
+        "m3": m3,
+        "slope": slope,
+        "r2": r2,
+        "up": up,
+        "spike": spike,
+        "fav": fav,
+        "sess": sess,
+        "age": age,
+        "nact": nact,
+        "up_act": up_act,
+        "slope_nz": slope_nz,
+        "r2_nz": r2_nz,
+        "sl3": sl3,
+    }
 
-    fs / ss are the game's favorites rate and session length relative
-    to the snapshot medians. A game players neither favorite (under
-    70% of the median rate) nor stay in (under half the median
-    session) rarely sustains a breakout, however fast it is growing
-    right now: the plain quality factor only ever cut cover by ~20%
-    for such games, so viral weeks kept ranking them above solid
-    growers. Halving the factor demotes them. Smooth scalings of
-    this cut were tried for v3 and all regressed (p09 0.91 -> 0.81),
-    so the binary form stays.
-    """
-    if fs < 0.7 or ss < 0.5:
-        return 0.5
-    return 1.0
+
+def _project_probability(m3, visits, rate, decay=PROJ_DECAY,
+                         spread_frac=PROJ_SPREAD):
+    """Probability that visits + 30 days of decaying exponential growth
+    reach 100,000, under a logistic with a spread that grows with the
+    projection itself."""
+    future = 0.0
+    level = m3
+    for t in range(30):
+        level *= 1.0 + rate * (decay ** t)
+        if level < 0.0:
+            level = 0.0
+        future += level
+    proj = visits + future
+    spread = spread_frac * proj + 8000.0
+    z = (proj - 100000.0) / spread
+    if z >= 60.0:
+        return 1.0
+    if z <= -60.0:
+        return 0.0
+    return 1.0 / (1.0 + math.exp(-z))
 
 
-def quality_factor(fs, ss):
-    """Quality factor from favorites rate and session length, with the
-    weak-retention discount folded in."""
-    q = clamp(fs, 0.7, 1.4) ** 0.4 * clamp(ss, 0.8, 1.3) ** 0.4
-    return q * retention_factor(fs, ss)
+def _quality(f, use_r2):
+    """Mild quality factor from favorites share, session length and a
+    discount for one-day spikes."""
+    q = 0.85 + 0.3 * min(f["fav"] / 0.08, 1.0)
+    q *= 0.85 + 0.3 * min(f["sess"] / 10.0, 1.0)
+    if f["spike"] > 3.5:
+        q *= math.sqrt(3.5 / f["spike"])
+    if use_r2:
+        q *= 0.7 + 0.3 * f["r2"]
+    return q
 
 
-def steady_grower_boost(slope, r2, dmed):
-    """Quiet-week steady-grower boost (v3).
-
-    In a mildly falling week the platform dip hides steady growers
-    rather than killing them: a tight, moderate climb (R^2 >= 0.8,
-    slope 0.10-0.25) is evidence the game compounds on its own, so
-    its cover is multiplied by 1.5. The drift window stops at the
-    no-breakout gate's edge (-0.18) so a boosted cover can never
-    talk the gate out of emptying a collapsing week.
-    """
-    if QUIET_BOOST_DRIFT_LO < dmed <= QUIET_BOOST_DRIFT_HI:
-        if r2 >= QUIET_BOOST_R2_MIN and QUIET_BOOST_SLOPE_LO <= slope < QUIET_BOOST_SLOPE_HI:
-            return QUIET_BOOST
-    return 1.0
+def steady_score(f):
+    """Score for the steady-grower track."""
+    rate = f["slope"]
+    if rate > PROJ_CAP:
+        rate = PROJ_CAP
+    elif rate < -0.10:
+        rate = -0.10
+    prob = _project_probability(f["m3"], f["visits"], rate)
+    q = _quality(f, use_r2=True)
+    gate = (GATE_BASE + (1.0 - GATE_BASE) * f["r2"] ** GATE_EXP)
+    gate *= (GATE_BASE + (1.0 - GATE_BASE) * f["up"] ** GATE_EXP)
+    return prob * q * gate
 
 
-def week_type(dmed):
-    """Classify the week from platform drift: viral / normal / quiet."""
-    if dmed > 0.25:
+def launch_score(f):
+    """Score for the launch track, or None when the game is not a
+    credible launch candidate."""
+    if f["age"] > LAUNCH_MAX_AGE:
+        return None
+    if f["slope"] < LAUNCH_MIN_SLOPE:
+        return None
+    if f["nact"] < LAUNCH_MIN_ACTIVE:
+        return None
+    if f["m3"] < LAUNCH_MIN_LEVEL:
+        return None
+    rate = 0.5 * f["slope_nz"] + 0.5 * f["sl3"]
+    if rate > LAUNCH_CAP:
+        rate = LAUNCH_CAP
+    elif rate < -0.10:
+        rate = -0.10
+    prob = _project_probability(f["m3"], f["visits"], rate)
+    q = _quality(f, use_r2=False)
+    gate = (0.1 + 0.9 * f["r2_nz"] ** 3) * (0.1 + 0.9 * f["up_act"] ** 3)
+    return prob * q * gate
+
+
+def week_kind(games):
+    """Classify the week from the platform-wide drift: the median over all
+    games of log((mean of the last 3 days + 1) / (mean of the first 3 days
+    + 1)). Strongly negative drift means no breakout week."""
+    drifts = []
+    for g in games:
+        daily = g.get("daily_visits") or []
+        if len(daily) >= 6:
+            first = sum(daily[:3]) / 3.0
+            last = sum(daily[-3:]) / 3.0
+            drifts.append(math.log((last + 1.0) / (first + 1.0)))
+        elif len(daily) >= 2:
+            drifts.append(math.log((daily[-1] + 1.0) / (daily[0] + 1.0)))
+    if not drifts:
+        return "quiet"
+    drifts.sort()
+    m = len(drifts)
+    drift = drifts[m // 2] if m % 2 else 0.5 * (drifts[m // 2 - 1] + drifts[m // 2])
+    if drift < -0.10:
+        return "none"
+    if drift > 0.25:
         return "viral"
-    if dmed > 0.0:
+    if drift > 0.03:
         return "normal"
     return "quiet"
 
 
-def clamp(x, lo, hi):
-    return lo if x < lo else hi if x > hi else x
-
-
-def median(values):
-    vals = sorted(values)
-    n = len(vals)
-    if n == 0:
-        return 0.0
-    mid = n // 2
-    if n % 2:
-        return float(vals[mid])
-    return (vals[mid - 1] + vals[mid]) / 2.0
-
-
-def slope_r2(nz):
-    """OLS slope and R^2 of log(v+1) vs day index over nonzero days."""
-    if len(nz) < 2:
-        return 0.0, 0.0
-    xs = [float(i) for i, _ in nz]
-    ys = [math.log(v + 1.0) for _, v in nz]
-    n = len(xs)
-    mx = sum(xs) / n
-    my = sum(ys) / n
-    sxx = sum((x - mx) ** 2 for x in xs)
-    syy = sum((y - my) ** 2 for y in ys)
-    if sxx == 0.0 or syy == 0.0:
-        return 0.0, 0.0
-    sxy = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
-    slope = sxy / sxx
-    r2 = (sxy * sxy) / (sxx * syy)
-    return slope, clamp(r2, 0.0, 1.0)
-
-
-def score_game(g, visits, med_fs, med_ss, dmed):
-    """Score one under-25k game: (cover, nonzero-day count, game id).
-
-    Cover is the projected 30-day coverage of the gap to 100,000
-    visits: current daily level x lookup multiplier x 30 days x
-    quality factor, divided by the gap. Games with fewer than 5
-    nonzero days are launches and score off their last day instead,
-    quality-gated (full base only when both favorites and sessions
-    beat the snapshot medians).
-    """
-    daily = g.get("daily_visits", []) or []
-    nz = [(i, v) for i, v in enumerate(daily) if v > 0]
-    slope, r2 = slope_r2(nz)
-
-    if nz:
-        last3 = sum(daily[-3:]) / len(daily[-3:])
-        nz_vals = [v for _, v in nz]
-        med5 = median(nz_vals[-5:])
-        level = min(last3, 3.0 * med5)
-    else:
-        level = 0.0
-
-    fs = (g.get("favorites", 0) / max(1, visits)) / med_fs if med_fs else 1.0
-    ss = g.get("avg_session_min", 0.0) / med_ss if med_ss else 1.0
-    gap = 100000 - visits
-    q = quality_factor(fs, ss)
-
-    m = MED.get((slope_bin(slope), r2_band(r2)), BAND_MED[r2_band(r2)])
-    if len(nz) >= 5:
-        cover = level * m * 30.0 * q / gap if gap > 0 else 0.0
-    else:
-        last = daily[-1] if daily else 0
-        base = last * 120.0 * q / gap if gap > 0 else 0.0
-        cover = base if (fs > 1.0 and ss > 1.0) else base * 0.3
-
-    cover *= steady_grower_boost(slope, r2, dmed)
-    return (cover, len(nz), str(g.get("id")))
-
-
-def select_picks(candidates, dmed):
-    """Pick the ranked list from scored candidates for this week.
-
-    Main candidates (5+ nonzero days) above the week's threshold,
-    best cover first, up to the week's max picks; then launch picks
-    fill the remaining slots up to the week's launch allowance.
-    The no-breakout gate empties the list in a strongly falling
-    week with no convincing candidate.
-    """
-    maxn, threshold, nlaunch = WEEK_PLANS[week_type(dmed)]
-    main = sorted(
-        (c for c in candidates if c[1] >= 5 and c[0] >= threshold),
-        key=lambda c: (-c[0], c[2]),
-    )
-    launch = sorted(
-        (c for c in candidates if c[1] < 5 and c[0] >= threshold),
-        key=lambda c: (-c[0], c[2]),
-    )
-    picks = [c[2] for c in main[:maxn]]
-    for c in launch[:nlaunch]:
-        if len(picks) >= maxn:
+def rank_snapshot(snapshot):
+    """Return the ranked list of game ids for one snapshot."""
+    games = snapshot.get("games") or []
+    kind = week_kind(games)
+    n_steady, n_launch = SLOTS[kind]
+    if n_steady == 0 and n_launch == 0:
+        return []
+    feats = []
+    for g in games:
+        if (g.get("visits") or 0) < 25000:
+            feats.append(game_features(g))
+    steady = sorted(feats, key=lambda f: (-steady_score(f), f["id"]))
+    launches = []
+    for f in feats:
+        s = launch_score(f)
+        if s is not None and s >= THRESHOLDS[kind]:
+            launches.append((s, f))
+    launches.sort(key=lambda t: (-t[0], t[1]["id"]))
+    picks = []
+    for f in steady:
+        if len(picks) >= n_steady:
             break
-        picks.append(c[2])
-
-    # No-breakout gate: a strongly falling week with no convincing
-    # candidate scores better empty than with weak picks.
-    if dmed < GATE_DRIFT:
-        top = max((c[0] for c in candidates), default=None)
-        if top is None or top < GATE_COVER:
-            picks = []
-
+        picks.append(f["id"])
+    for _, f in launches:
+        if len(picks) >= n_steady + n_launch:
+            break
+        if f["id"] not in picks:
+            picks.append(f["id"])
+    if FILL_STEADY[kind]:
+        for f in steady:
+            if len(picks) >= n_steady + n_launch:
+                break
+            if f["id"] not in picks:
+                picks.append(f["id"])
     return picks[:10]
 
 
-def rank_snapshot(snapshot):
-    games = snapshot.get("games", [])
-
-    # Snapshot-level medians over ALL games.
-    fs_all = [g.get("favorites", 0) / max(1, g.get("visits", 0)) for g in games]
-    ss_all = [g.get("avg_session_min", 0.0) for g in games]
-    med_fs = median(fs_all) if fs_all else 0.0
-    med_ss = median(ss_all) if ss_all else 0.0
-
-    # Platform drift from big games (visits >= 25,000).
-    big = [g for g in games if g.get("visits", 0) >= 25000]
-    if big:
-        last = len(big[0].get("daily_visits", [])) - 1
-        if last < 0:
-            dsum, dmed = 1.0, 0.0
-        else:
-            first_sum = sum(g.get("daily_visits", [0])[0] for g in big)
-            last_sum = sum(
-                g.get("daily_visits", [0])[last]
-                if len(g.get("daily_visits", [])) > last else 0
-                for g in big
-            )
-            dsum = last_sum / max(1, first_sum)
-            ratios = []
-            for g in big:
-                daily = g.get("daily_visits", [])
-                if len(daily) > last:
-                    ratios.append(math.log((daily[last] + 1.0) / (daily[0] + 1.0)))
-            dmed = median(ratios) if ratios else 0.0
-    else:
-        dsum, dmed = 1.0, 0.0
-    _ = dsum  # computed for diagnostics; the week type uses dmed only.
-
-    candidates = []  # (cover, nz_count, game_id)
-    for g in games:
-        visits = g.get("visits", 0)
-        if visits >= 25000:
-            continue
-        candidates.append(score_game(g, visits, med_fs, med_ss, dmed))
-
-    return {"ranked": select_picks(candidates, dmed)}
+def process_file(in_path, out_path):
+    with open(in_path, "r", encoding="utf-8") as fh:
+        snapshot = json.load(fh)
+    ranked = rank_snapshot(snapshot)
+    with open(out_path, "w", encoding="utf-8") as fh:
+        json.dump({"ranked": ranked}, fh)
+        fh.write("\n")
 
 
 def main(argv):
-    input_dir = argv[1] if len(argv) > 1 else "/input"
-    output_dir = argv[2] if len(argv) > 2 else "/output"
-    os.makedirs(output_dir, exist_ok=True)
-    for name in sorted(os.listdir(input_dir)):
+    in_arg = argv[1] if len(argv) > 1 else os.environ.get(
+        "MAKEFUN_INPUT_DIR", "/input")
+    out_arg = argv[2] if len(argv) > 2 else os.environ.get(
+        "MAKEFUN_OUTPUT_DIR", "/output")
+    if os.path.isfile(in_arg):
+        out_path = out_arg
+        if os.path.isdir(out_arg):
+            base = os.path.basename(in_arg)
+            stem = base[:-3] if base.endswith(".in") else base
+            out_path = os.path.join(out_arg, stem + ".out")
+        parent = os.path.dirname(out_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        process_file(in_arg, out_path)
+        return 0
+    os.makedirs(out_arg, exist_ok=True)
+    for name in sorted(os.listdir(in_arg)):
         if not name.endswith(".in"):
             continue
-        with open(os.path.join(input_dir, name), "r", encoding="utf-8") as fh:
-            snapshot = json.load(fh)
-        answer = rank_snapshot(snapshot)
-        out_name = name[:-3] + ".out"
-        with open(os.path.join(output_dir, out_name), "w", encoding="utf-8") as fh:
-            fh.write(json.dumps(answer) + "\n")
+        stem = name[:-3]
+        process_file(os.path.join(in_arg, name),
+                     os.path.join(out_arg, stem + ".out"))
+    return 0
 
 
 if __name__ == "__main__":
-    main(sys.argv)
+    sys.exit(main(sys.argv))
